@@ -26,7 +26,7 @@ jobs:
           - os: windows-2025
             label: windows
             binary: cta-plugin.exe
-          - os: macos-15
+          - os: macos-26
             label: macos
             binary: cta-plugin
     runs-on: ${{ matrix.os }}
@@ -123,8 +123,13 @@ jobs:
           with tempfile.TemporaryDirectory() as home:
               if sys.platform == "win32":
                   import winreg
-                  subprocess.run([str(bundle / "cta-install.exe")], check=True,
-                                 stdin=subprocess.DEVNULL, timeout=30)
+                  # Windows can report NUL as a terminal. Use a pipe so the
+                  # installer skips its interactive "press any key" pause.
+                  install = subprocess.run([str(bundle / "cta-install.exe")],
+                                           input=b"", capture_output=True, timeout=60)
+                  if install.returncode:
+                      raise RuntimeError(f"Installer exited {install.returncode}: "
+                                         f"{install.stdout!r} {install.stderr!r}")
                   key = r"Software\Mozilla\NativeMessagingHosts\cta_plugin"
                   with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as entry:
                       manifest = Path(winreg.QueryValue(entry, ""))
