@@ -107,8 +107,16 @@ jobs:
       - name: Install and ping the extracted plugin
         shell: python
         run: |
-          import json, os, re, struct, subprocess, sys, tempfile
+          import json, os, re, struct, subprocess, sys, tempfile, traceback
           from pathlib import Path
+
+          def annotate_error(kind, error, frames):
+              message = "".join(traceback.format_exception(kind, error, frames))
+              message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error::{message}")
+              sys.__excepthook__(kind, error, frames)
+
+          sys.excepthook = annotate_error
 
           bundle = Path("extracted/cta-plugin-${{ matrix.label }}").resolve()
           plugin = bundle / "${{ matrix.binary }}"
@@ -133,10 +141,10 @@ jobs:
               assert Path(settings["path"]) == plugin, settings
 
           payload = json.dumps({"type": "ping"}).encode()
-          out = subprocess.run([str(plugin)], capture_output=True, check=True, timeout=30,
+          out = subprocess.run([str(plugin)], capture_output=True, timeout=30,
                                input=struct.pack("=I", len(payload)) + payload)
-          if len(out.stdout) < 4:
-              raise SystemExit(f"No native messaging response: {out.stderr[:400]!r}")
+          if out.returncode or len(out.stdout) < 4:
+              raise RuntimeError(f"No native messaging response (exit {out.returncode}): {out.stderr[:400]!r}")
           size, = struct.unpack("=I", out.stdout[:4])
           assert size == len(out.stdout) - 4, "Invalid response size"
           reply = json.loads(out.stdout[4:])
