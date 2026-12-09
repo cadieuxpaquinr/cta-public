@@ -1,0 +1,204 @@
+# The app repo runs this workflow manually for build checks.
+# Publish from the public plugin repo by pushing a plugin-v<version> tag.
+
+name: plugin
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["plugin-v*"]
+  # Also runnable by hand, to see that it still builds before tagging.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'cadieuxpaquinr/cta-public'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: linux
+            binary: cta-plugin
+          - os: windows-2025
+            label: windows
+            binary: cta-plugin.exe
+          - os: macos-15
+            label: macos
+            binary: cta-plugin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        shell: python
+        run: |
+          import os, pathlib, re
+          version = re.search(r'(?m)^VERSION = "(\d+\.\d+\.\d+)"$',
+                              pathlib.Path("host/cta_plugin.py").read_text(encoding="utf-8"))
+          if not version or os.environ["GITHUB_REF_NAME"] != f"plugin-v{version[1]}":
+              raise SystemExit("Tag must match VERSION in host/cta_plugin.py")
+
+      - name: Install PyInstaller
+        run: python -m pip install --disable-pip-version-check pyinstaller
+
+      - name: Build the plugin
+        run: >
+          pyinstaller --onefile --name cta-plugin
+          --distpath dist host/cta_plugin.py
+
+      # Windows gets an installer it can double-click, so that setting this
+      # up never asks anyone to open a terminal.
+      - name: Build the installer
+        if: matrix.label == 'windows'
+        run: >
+          pyinstaller --onefile --name cta-install
+          --distpath dist host/install.py
+
+      # What a person downloads: the program, the installer for their
+      # platform, and the manifest it fills in. Nothing else.
+      - name: Gather the release folder
+        shell: bash
+        run: |
+          out="cta-plugin-${{ matrix.label }}"
+          mkdir -p "$out"
+          cp "dist/${{ matrix.binary }}" "$out/"
+          cp host/cta_plugin.json "$out/"
+          if [ "${{ matrix.label }}" = "windows" ]; then
+            cp dist/cta-install.exe "$out/"
+            # The same installer as source, for route B and for reading.
+            cp host/install.py "$out/"
+          else
+            cp host/install.sh "$out/"
+            chmod +x "$out/install.sh" "$out/${{ matrix.binary }}"
+          fi
+          cp SCRIPT_INSTALL.md "$out/"
+
+      - name: Zip it
+        shell: bash
+        run: |
+          out="cta-plugin-${{ matrix.label }}"
+          if [ "${{ matrix.label }}" = "windows" ]; then
+            powershell -Command "Compress-Archive -Path '$out' -DestinationPath '$out.zip'"
+          else
+            zip -r "$out.zip" "$out"
+          fi
+
+      - name: Extract the release ZIP
+        shell: bash
+        run: |
+          archive="cta-plugin-${{ matrix.label }}.zip"
+          if [ "${{ matrix.label }}" = "windows" ]; then
+            powershell -Command "Expand-Archive -Path '$archive' -DestinationPath extracted"
+          else
+            unzip -q "$archive" -d extracted
+          fi
+
+      - name: Install and ping the extracted plugin
+        shell: python
+        run: |
+          import json, os, re, struct, subprocess, sys, tempfile
+          from pathlib import Path
+
+          bundle = Path("extracted/cta-plugin-${{ matrix.label }}").resolve()
+          plugin = bundle / "${{ matrix.binary }}"
+          with tempfile.TemporaryDirectory() as home:
+              if sys.platform == "win32":
+                  import winreg
+                  subprocess.run([str(bundle / "cta-install.exe")], check=True,
+                                 stdin=subprocess.DEVNULL, timeout=30)
+                  key = r"Software\Mozilla\NativeMessagingHosts\cta_plugin"
+                  with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as entry:
+                      manifest = Path(winreg.QueryValue(entry, ""))
+              else:
+                  subprocess.run(["sh", str(bundle / "install.sh")], check=True,
+                                 env={**os.environ, "HOME": home}, timeout=30)
+                  registration = ("Library/Application Support/Mozilla/NativeMessagingHosts"
+                                  if sys.platform == "darwin" else ".mozilla/native-messaging-hosts")
+                  manifest = Path(home, registration, "cta_plugin.json")
+
+              settings = json.loads(manifest.read_text(encoding="utf-8"))
+              assert settings["name"] == "cta_plugin", settings
+              assert settings["allowed_extensions"] == ["convert-them-all@local"], settings
+              assert Path(settings["path"]) == plugin, settings
+
+          payload = json.dumps({"type": "ping"}).encode()
+          out = subprocess.run([str(plugin)], capture_output=True, check=True, timeout=30,
+                               input=struct.pack("=I", len(payload)) + payload)
+          if len(out.stdout) < 4:
+              raise SystemExit(f"No native messaging response: {out.stderr[:400]!r}")
+          size, = struct.unpack("=I", out.stdout[:4])
+          assert size == len(out.stdout) - 4, "Invalid response size"
+          reply = json.loads(out.stdout[4:])
+          version = re.search(r'(?m)^VERSION = "(\d+\.\d+\.\d+)"$',
+                              Path("host/cta_plugin.py").read_text(encoding="utf-8"))
+          assert reply["type"] == "report" and reply["version"] == version[1], reply
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cta-plugin-${{ matrix.label }}
+          path: cta-plugin-${{ matrix.label }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.repository == 'cadieuxpaquinr/cta-public' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+          merge-multiple: true
+
+      - name: Package and check the Python installer
+        run: |
+          git archive --format=zip --prefix=cta-plugin-source/ \
+            --output=built/cta-plugin-source.zip HEAD -- \
+            SCRIPT_INSTALL.md host/cta_plugin.py host/cta_plugin.json host/install.py host/install.sh
+          unpacked=$(mktemp -d)
+          unzip -q built/cta-plugin-source.zip -d "$unpacked"
+          export HOME="$unpacked/home"
+          source="$unpacked/cta-plugin-source/host"
+          sh "$source/install.sh"
+          python3 - "$source" <<'PYTHON'
+          import json, sys
+          from pathlib import Path
+
+          manifest = Path.home() / ".mozilla/native-messaging-hosts/cta_plugin.json"
+          settings = json.loads(manifest.read_text(encoding="utf-8"))
+          assert settings["path"] == str(Path(sys.argv[1]) / "cta_plugin.py")
+          assert settings["allowed_extensions"] == ["convert-them-all@local"]
+          assert all((Path(sys.argv[1]) / file).is_file()
+                     for file in ("cta_plugin.py", "cta_plugin.json", "install.py", "install.sh"))
+          PYTHON
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for platform in linux windows macos source; do
+            unzip -tq "built/cta-plugin-$platform.zip"
+          done
+          gh release create "$GITHUB_REF_NAME" \
+            built/cta-plugin-linux.zip built/cta-plugin-windows.zip \
+            built/cta-plugin-macos.zip built/cta-plugin-source.zip \
+            --verify-tag --draft --title "$GITHUB_REF_NAME" \
+            --notes "Download the ZIP for your system and follow SCRIPT_INSTALL.md inside. Compiled builds support Linux x64, Windows x64, and Apple silicon macOS. The source ZIP uses Python."
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

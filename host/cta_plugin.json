@@ -1,0 +1,7 @@
+{
+  "name": "cta_plugin",
+  "description": "Convert Them All plugin: runs yt-dlp and ffmpeg for the add-on.",
+  "path": "__PATH__",
+  "type": "stdio",
+  "allowed_extensions": ["convert-them-all@local"]
+}
