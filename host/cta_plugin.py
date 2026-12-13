@@ -312,9 +312,7 @@ def first_word_after(text, marker):
     return text.splitlines()[0] if text else ""
 
 
-# yt-dlp needs a JavaScript runtime to unscramble some sites, YouTube above all.
-# Only deno is enabled by default, so a runtime that is already here is named on
-# the command line rather than asking anyone to install another one.
+# Report Node first because it is the runtime the add-on recommends.
 JS_RUNTIMES = ("node", "deno", "bun")
 
 # Which releases exist, asked once a day. yt-dlp ships every few weeks, so
@@ -385,20 +383,37 @@ def runtime_in_folders(name, folders):
     return None
 
 
-def js_runtime():
+def installed_js_runtimes():
     folders = list(dict.fromkeys(windows_runtime_folders())) if sys.platform == "win32" else None
     for name in JS_RUNTIMES:
         found = shutil.which(name) if folders is None else runtime_in_folders(name, folders)
         if found:
-            return {"found": True, "name": name, "path": os.path.abspath(found)}
+            yield name, os.path.abspath(found)
+
+
+def js_runtime():
+    for name, path in installed_js_runtimes():
+        return {"found": True, "name": name, "path": path}
     return {"found": False}
 
 
-def runtime_args():
-    runtime = js_runtime()
-    if not runtime["found"]:
+def runtime_args(ytdlp):
+    runtimes = list(installed_js_runtimes())
+    if not runtimes:
         return []
-    return ["--js-runtimes", f"{runtime['name']}:{runtime['path']}"]
+    # Check the installed build itself so old builds and backports keep working.
+    try:
+        help_text = run([ytdlp, "--no-config", "--help"])
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
+    if help_text.returncode or not re.search(r"(?m)^\s*--js-runtimes[ \t]+", help_text.stdout):
+        return []
+
+    # Let yt-dlp apply its own version requirements and choose a usable runtime.
+    args = []
+    for name, path in runtimes:
+        args.extend(["--js-runtimes", f"{name}:{path}"])
+    return args
 
 
 def cache_file():
@@ -657,7 +672,7 @@ def probe(message):
 
     try:
         done = subprocess.run(
-            [ytdlp, "--no-config", "--no-warnings", "--no-playlist", "-J", *runtime_args(), "--", url],
+            [ytdlp, "--no-config", "--no-warnings", "--no-playlist", "-J", *runtime_args(ytdlp), "--", url],
             capture_output=True, text=True, timeout=PROBE_TIMEOUT, shell=False,
         )
     except (OSError, subprocess.SubprocessError) as error:
@@ -803,7 +818,7 @@ def download_command(ytdlp, ffmpeg, folder, template):
     if ffmpeg:
         command += ["--ffmpeg-location", ffmpeg]
 
-    return command + runtime_args()
+    return command + runtime_args(ytdlp)
 
 
 def run_download(command, job=None, phase=None):
