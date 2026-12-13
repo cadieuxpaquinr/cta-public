@@ -23,6 +23,7 @@ import itertools
 import json
 import math
 import os
+import re
 import time
 import urllib.request
 import platform
@@ -41,7 +42,7 @@ from pathlib import Path
 # moves at its own pace, so it is not the add-on's number. Raise the middle
 # number when the add-on can ask for something new, and say so in "can" below
 # as well, because that is what the add-on actually reads.
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 # What this used to be, and what an add-on from before semantic versioning
 # still looks for: a bare number, refusing to answer anything to a report
@@ -314,7 +315,7 @@ def first_word_after(text, marker):
 # yt-dlp needs a JavaScript runtime to unscramble some sites, YouTube above all.
 # Only deno is enabled by default, so a runtime that is already here is named on
 # the command line rather than asking anyone to install another one.
-JS_RUNTIMES = ("deno", "bun", "node")
+JS_RUNTIMES = ("node", "deno", "bun")
 
 # Which releases exist, asked once a day. yt-dlp ships every few weeks, so
 # counting days since a release says nothing useful: being on the newest one
@@ -324,12 +325,80 @@ RELEASES_TTL = 24 * 60 * 60
 RELEASES_TIMEOUT = 5
 
 
+def windows_runtime_folders():
+    """Read the saved PATH in case Firefox inherited it before Node was installed."""
+    import winreg
+
+    variables = {key.lower(): value for key, value in os.environ.items()}
+    paths = [variables.get("path", "")]
+    keys = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+    )
+    for hive, key in keys:
+        try:
+            with winreg.OpenKey(hive, key) as handle:
+                count = winreg.QueryInfoKey(handle)[1]
+                for index in range(count):
+                    try:
+                        name, value, kind = winreg.EnumValue(handle, index)
+                    except OSError:
+                        continue
+                    if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                        continue
+                    if name.lower() == "path":
+                        paths.append(value)
+                    else:
+                        variables[name.lower()] = value
+        except OSError:
+            continue
+
+    for path in paths:
+        # Saved PATH entries may use variables such as %NVM_SYMLINK%.
+        for _ in range(8):
+            expanded = re.sub(r"%([^%]+)%", lambda item: variables.get(item[1].lower(), item[0]), path)
+            if expanded == path:
+                break
+            path = expanded
+        for entry in path.split(";"):
+            if entry := entry.strip().strip('"').strip():
+                folder = Path(entry)
+                if folder.is_absolute():
+                    yield folder
+
+    # The official installer can leave its install location out of PATH.
+    for variable in ("programw6432", "programfiles", "programfiles(x86)"):
+        if root := variables.get(variable):
+            folder = Path(root) / "nodejs"
+            if folder.is_absolute():
+                yield folder
+
+
+def runtime_in_folders(name, folders):
+    for folder in folders:
+        candidate = folder / (name + ".exe")
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def js_runtime():
+    folders = list(dict.fromkeys(windows_runtime_folders())) if sys.platform == "win32" else None
     for name in JS_RUNTIMES:
-        found = shutil.which(name)
+        found = shutil.which(name) if folders is None else runtime_in_folders(name, folders)
         if found:
-            return {"found": True, "name": name, "path": found}
+            return {"found": True, "name": name, "path": os.path.abspath(found)}
     return {"found": False}
+
+
+def runtime_args():
+    runtime = js_runtime()
+    if not runtime["found"]:
+        return []
+    return ["--js-runtimes", f"{runtime['name']}:{runtime['path']}"]
 
 
 def cache_file():
@@ -588,7 +657,7 @@ def probe(message):
 
     try:
         done = subprocess.run(
-            [ytdlp, "--no-config", "--no-warnings", "--no-playlist", "-J", "--", url],
+            [ytdlp, "--no-config", "--no-warnings", "--no-playlist", "-J", *runtime_args(), "--", url],
             capture_output=True, text=True, timeout=PROBE_TIMEOUT, shell=False,
         )
     except (OSError, subprocess.SubprocessError) as error:
@@ -734,11 +803,7 @@ def download_command(ytdlp, ffmpeg, folder, template):
     if ffmpeg:
         command += ["--ffmpeg-location", ffmpeg]
 
-    runtime = js_runtime()
-    if runtime["found"] and runtime["name"] != "deno":
-        command += ["--js-runtimes", runtime["name"]]
-
-    return command
+    return command + runtime_args()
 
 
 def run_download(command, job=None, phase=None):
