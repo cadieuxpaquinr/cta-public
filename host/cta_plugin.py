@@ -18,6 +18,7 @@ Downloads and is not on the PATH, where this would otherwise be the only place
 it looked.
 """
 
+import errno
 import itertools
 import json
 import math
@@ -690,6 +691,11 @@ def download(message, job=None):
                 if job.cancelled:
                     return {"type": "error", "reason": "cancelled"}
                 if code == 0 and staged_file(file, stage):
+                    if "--keep-video" in chosen:
+                        for retained in sorted(stage.iterdir()):
+                            if (retained != file and retained.stem == file.stem
+                                    and staged_file(retained, stage)):
+                                publish_download(folder, retained.stem, retained)
                     return publish_download(folder, file.stem, file)
             return {"type": "error", "reason": "ytdlp-failed", "code": code,
                     "detail": detail or "No trimmed file was downloaded."}
@@ -1024,6 +1030,43 @@ def encode_downloaded_gif(ffmpeg, source, output, start, length, rate, width,
     return None
 
 
+def move_without_replacing(source, output):
+    """Use native no-replace rename on filesystems without hard links."""
+    if os.name == "nt":
+        source.rename(output)
+        return
+
+    try:
+        os.link(source, output)
+        return
+    except OSError as error:
+        if error.errno not in (
+            errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS,
+        ):
+            raise
+        link_error = error
+
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    old_path, new_path = os.fsencode(source), os.fsencode(output)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        at_fdcwd = -100
+        rename_noreplace = 1
+        libc.renameat2.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        status = libc.renameat2(at_fdcwd, old_path, at_fdcwd, new_path, rename_noreplace)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_excl = 0x00000004
+        libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        status = libc.renamex_np(old_path, new_path, rename_excl)
+    else:
+        raise link_error
+    if status != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(source), None, str(output))
+
+
 def publish_download(folder, name, source):
     # The staging folder is on the destination filesystem. Publish the
     # completed file atomically, without reserving an empty destination.
@@ -1032,10 +1075,7 @@ def publish_download(folder, name, source):
         suffix = f" ({count})" if count else ""
         output = folder / f"{stem}{suffix}{source.suffix}"
         try:
-            if os.name == "nt":
-                source.rename(output)  # Windows rename fails if output exists.
-            else:
-                os.link(source, output)
+            move_without_replacing(source, output)
         except FileExistsError:
             continue
         return download_result(output)
