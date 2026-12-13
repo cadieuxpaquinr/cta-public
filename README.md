@@ -17,12 +17,4 @@ yt-dlp. Trimming and GIF encoding also require FFmpeg.
 
 ## Independent AI code review
 
-[✓ CodeRabbit review completed for PR #1](https://github.com/cadieuxpaquinr/cta-public/runs/150993037032)
-
-All nine review threads were resolved. [CodeRabbit’s final review](https://github.com/cadieuxpaquinr/cta-public/pull/1#issuecomment-7666480432)
-reported no new actionable findings at commit `c969c45`. CodeRabbit withheld
-automatic approval because the pull request changed its approval settings.
-
-The release includes [later changes to GIF encoding and file handling](https://github.com/cadieuxpaquinr/cta-public/compare/c969c45...plugin-v1.1.0)
-outside that review. The [1.1.0 installer checks](https://github.com/cadieuxpaquinr/cta-public/actions/runs/49132083550)
-passed on Linux, Windows and macOS.
+[✓ CodeRabbit check for PR #1](https://github.com/cadieuxpaquinr/cta-public/runs/150993037032) · [CodeRabbit review](https://github.com/cadieuxpaquinr/cta-public/pull/1#issuecomment-7666480432) · [Changes since the review](https://github.com/cadieuxpaquinr/cta-public/compare/c969c45...plugin-v1.1.0) · [1.1.0 installer checks](https://github.com/cadieuxpaquinr/cta-public/actions/runs/49132083550)
