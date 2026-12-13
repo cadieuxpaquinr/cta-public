@@ -35,7 +35,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -157,7 +157,7 @@ jobs:
                               Path("host/cta_plugin.py").read_text(encoding="utf-8"))
           assert reply["type"] == "report" and reply["version"] == version[1], reply
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cta-plugin-${{ matrix.label }}
           path: cta-plugin-${{ matrix.label }}.zip
@@ -174,7 +174,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: built
           merge-multiple: true
