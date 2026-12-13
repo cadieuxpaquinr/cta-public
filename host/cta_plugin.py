@@ -983,51 +983,53 @@ def capture_lines(command, on_line, job=None):
             child = None
 
 
-def gif_filter(rate, width, colors=256, dither="bayer"):
-    return (
-        f"[0:v:0]fps={rate},scale={width}:-2:flags=lanczos,split[a][b];"
-        f"[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
-        f"[b][p]paletteuse=dither={GIF_DITHER[dither]}:diff_mode=rectangle[gif]"
-    )
-
-
-def gif_arguments(rate, width, colors=256, dither="bayer", repeat="forever"):
-    return ["-an", "-filter_complex", gif_filter(rate, width, colors, dither),
-            "-map", "[gif]", "-loop", str(GIF_REPEAT[repeat])]
-
-
-def encode_downloaded_gif(ffmpeg, source, output, start, length, rate, width,
-                          colors, dither, repeat, job):
-    tail = deque(maxlen=TAIL_LINES)
+def gif_commands(ffmpeg, source, output, start, length, rate, width,
+                 colors=256, dither="bayer", repeat="forever"):
+    # Limit both reads to the same interval. A split filter would buffer every
+    # scaled frame while waiting for palettegen to finish reading the input.
     clip = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-            "-progress", "pipe:1", "-ss", str(start), "-t", str(length), "-i", str(source)]
+            "-progress", "pipe:1"]
+    if start:
+        clip += ["-ss", str(start)]
+    if length:
+        clip += ["-t", str(length)]
+    clip += ["-i", str(source)]
     scale = f"fps={rate},scale={width}:-2:flags=lanczos"
     palette = output.with_name("palette.png")
     generate = [*clip, "-filter_threads", "1",
-                "-vf", f"{scale},palettegen=max_colors={colors}:stats_mode=diff",
+                "-map", "0:v:0", "-vf", f"{scale},palettegen=max_colors={colors}:stats_mode=full",
                 "-frames:v", "1", "-update", "1", str(palette)]
     encode = [*clip, "-i", str(palette), "-filter_complex_threads", "1", "-an",
               "-filter_complex", f"[0:v:0]{scale}[scaled];"
               f"[scaled][1:v:0]paletteuse=dither={GIF_DITHER[dither]}:diff_mode=rectangle[gif]",
               "-map", "[gif]", "-loop", str(GIF_REPEAT[repeat]), str(output)]
+    return generate, encode
+
+
+def encode_gif(commands, job=None):
+    tail = deque(maxlen=TAIL_LINES)
+    seconds = 0
 
     def line_read(line):
+        nonlocal seconds
         key, separator, value = line.partition("=")
         if key == "out_time_us" and value.isdigit():
+            seconds = round(int(value) / 1000000, 2)
             write_message({"type": "progress", "phase": "encode",
-                           "seconds": round(int(value) / 1000000, 2)})
+                           "seconds": seconds})
         elif line and not separator:
             tail.append(line)
 
-    for command, result in ((generate, palette), (encode, output)):
+    for command in commands:
+        result = Path(command[-1])
         try:
             code = capture_lines(command, line_read, job)
         except OSError as error:
-            return {"type": "error", "reason": "ffmpeg-failed", "detail": str(error)}
+            return 0, {"type": "error", "reason": "ffmpeg-failed", "detail": str(error)}
         if code != 0 or not result.is_file() or not result.stat().st_size:
-            return {"type": "error", "reason": "ffmpeg-failed", "code": code,
-                    "detail": "\n".join(tail) or "FFmpeg produced no GIF frames."}
-    return None
+            return 0, {"type": "error", "reason": "ffmpeg-failed", "code": code,
+                       "detail": "\n".join(tail) or "FFmpeg produced no GIF frames."}
+    return seconds, None
 
 
 def move_without_replacing(source, output):
@@ -1119,8 +1121,9 @@ def download_gif(message, choice, url, folder, ytdlp, job):
 
         encoded = stage / "encoded.gif"
         write_message({"type": "progress", "phase": "encode", "seconds": 0})
-        problem = encode_downloaded_gif(ffmpeg, source, encoded, start, length,
-                                        rate, width, colors, dither, repeat, job)
+        commands = gif_commands(ffmpeg, source, encoded, start, length,
+                                rate, width, colors, dither, repeat)
+        _, problem = encode_gif(commands, job)
         with job.lock:
             if job.cancelled:
                 return cancelled
@@ -1146,7 +1149,7 @@ def free_name(folder, stem, ext):
     return at
 
 
-def wanted_input(path, folder):
+def wanted_input(path):
     """The file to read, which has to be a real file inside the home folder.
 
     The add-on writes what the user picked into the download folder first,
@@ -1175,8 +1178,25 @@ def convert(message):
     reads it from there. A native message back to the browser is capped at
     1 MB, so handing back the bytes was never an option.
     """
-    global child
+    source, input_problem = wanted_input(message.get("input"))
+    # Only the browser's staging directory contains disposable copies. Never
+    # unlink a resolved symlink target or a file replaced during conversion.
+    staged = (message.get("temporary") is True and source is not None
+              and source.parent.parts[-2:] == ("convert-them-all", "tmp")
+              and Path(message["input"]).absolute() == source)
+    identity = source.stat() if staged else None
+    try:
+        return convert_file(message, source, input_problem)
+    finally:
+        if identity is not None:
+            try:
+                if os.path.samestat(identity, source.lstat()):
+                    source.unlink()
+            except OSError:
+                pass
 
+
+def convert_file(message, source, input_problem):
     try:
         target = one_of(message.get("target"), CONVERSIONS.keys(), "target")
     except ValueError as error:
@@ -1190,9 +1210,8 @@ def convert(message):
     if problem:
         return {"type": "error", "reason": "bad-folder", "detail": problem}
 
-    source, problem = wanted_input(message.get("input"), folder)
-    if problem:
-        return {"type": "error", "reason": "bad-input", "detail": problem}
+    if input_problem:
+        return {"type": "error", "reason": "bad-input", "detail": input_problem}
 
     paths = message.get("tools")
     ffmpeg, _ = locate("ffmpeg", paths)
@@ -1213,7 +1232,16 @@ def convert(message):
     except ValueError as error:
         return {"type": "error", "reason": "bad-format", "detail": str(error)}
 
-    out = free_name(folder, message.get("name") or source.stem, plan["ext"])
+    name = message.get("name") or source.stem
+    if plan.get("gif"):
+        with tempfile.TemporaryDirectory(prefix=".cta-gif-", dir=folder) as work:
+            out = Path(work) / "encoded.gif"
+            commands = gif_commands(ffmpeg, source, out, start, length, fps or 12, width or 320)
+            seconds, problem = encode_gif(commands)
+            if problem:
+                return problem
+            return {**publish_download(folder, name, out), "type": "converted", "seconds": seconds}
+
     command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
                "-progress", "pipe:1"]
     # Before -i, so the seek is done by skipping rather than by decoding
@@ -1223,13 +1251,18 @@ def convert(message):
     command += ["-i", str(source)]
     if plan.get("range") and length:
         command += ["-t", str(length)]
-    if plan.get("gif"):
-        command += gif_arguments(fps or 12, width or 320)
-    else:
-        command += list(plan["args"])
+    command += list(plan["args"])
     if plan.get("bitrate") and bitrate:
         command += ["-b:a", f"{bitrate}k"]
-    command += [str(out)]
+    # A successful exit can still leave a header-only file. Publish only
+    # after checking the final progress report, in the destination filesystem.
+    with tempfile.TemporaryDirectory(prefix=".cta-convert-", dir=folder) as work:
+        out = Path(work) / ("encoded." + plan["ext"])
+        return encode_local(command + [str(out)], out, folder, name, plan.get("range"))
+
+
+def encode_local(command, out, folder, name, require_video):
+    global child
 
     try:
         child = subprocess.Popen(
@@ -1244,10 +1277,15 @@ def convert(message):
     # out_time_us saying how far into the file it has read.
     tail = deque(maxlen=TAIL_LINES)
     seconds = 0
+    frames = 0
     try:
         for line in child.stdout:
             line = line.strip()
-            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+            if line.startswith("frame="):
+                count = line.partition("=")[2].strip()
+                if count.isdigit():
+                    frames = int(count)
+            elif line.startswith("out_time_us=") or line.startswith("out_time_ms="):
                 value = line.split("=", 1)[1]
                 if value.isdigit():
                     # out_time_us is microseconds; the older out_time_ms is too,
@@ -1262,28 +1300,12 @@ def convert(message):
     code = child.wait()
     child = None
 
-    # The temp file goes whatever happened, and only when the add-on says it
-    # made one: a path this helper was merely pointed at is not its to delete.
-    if message.get("temporary"):
-        try:
-            source.unlink(missing_ok=True)
-        except OSError:
-            pass
-
+    if code == 0 and require_video and not frames:
+        return {"type": "error", "reason": "ffmpeg-failed",
+                "detail": "No video frames in the selected range. Check the start and length."}
     if code == 0 and out.is_file() and out.stat().st_size:
-        return {
-            "type": "converted",
-            "file": str(out),
-            "name": out.name,
-            "bytes": out.stat().st_size,
-            "seconds": round(seconds, 1),
-        }
-    # A part-written file is worse than none: it looks like a result.
-    try:
-        if out.is_file() and not out.stat().st_size:
-            out.unlink(missing_ok=True)
-    except OSError:
-        pass
+        return {**publish_download(folder, name, out), "type": "converted",
+                "seconds": round(seconds, 1)}
     return {
         "type": "error",
         "reason": "ffmpeg-failed",
