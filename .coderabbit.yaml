@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: assertive
+  request_changes_workflow: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "host/**"
+      instructions: >
+        Review the native messaging boundary, input and download paths,
+        subprocess arguments, outbound requests and data, installer permissions,
+        and temporary files on success, failure, and cancellation. Identify
+        unexpected behavior with file and line references. State any platform
+        or runtime behavior that the source review cannot verify.
+    - path: ".github/workflows/**"
+      instructions: >
+        Review workflow permissions, dependency sources, and how the build
+        packages installer and plugin files. Flag any discrepancy between the
+        source under review and the assets published to users.

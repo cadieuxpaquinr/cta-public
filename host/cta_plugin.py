@@ -18,7 +18,10 @@ Downloads and is not on the PATH, where this would otherwise be the only place
 it looked.
 """
 
+import errno
+import itertools
 import json
+import math
 import os
 import time
 import urllib.request
@@ -28,6 +31,8 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.parse
 from collections import deque
 from pathlib import Path
@@ -36,7 +41,7 @@ from pathlib import Path
 # moves at its own pace, so it is not the add-on's number. Raise the middle
 # number when the add-on can ask for something new, and say so in "can" below
 # as well, because that is what the add-on actually reads.
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 # What this used to be, and what an add-on from before semantic versioning
 # still looks for: a bare number, refusing to answer anything to a report
@@ -76,6 +81,9 @@ METHODS = ("repackage", "compatible")
 AUDIO_BITRATES = (320, 256, 192, 160, 128, 96, 64)
 GIF_FPS = (5, 10, 12, 15, 20, 25)
 GIF_WIDTHS = (240, 320, 480, 640, 800)
+GIF_COLORS = (64, 128, 256)
+GIF_DITHER = {"bayer": "bayer:bayer_scale=5", "diffusion": "sierra2_4a", "none": "none"}
+GIF_REPEAT = {"forever": 0, "once": -1}
 # A cut can start anywhere in a long film, but asking for an hour of GIF is a
 # mistake rather than an intention.
 MAX_START = 24 * 60 * 60
@@ -87,7 +95,7 @@ CONVERSIONS = {
     # A GIF is pictures and no sound, cut to a range, scaled, and with a
     # palette worked out from the clip itself: the default palette is what
     # makes a bad GIF look like a broken one.
-    "gif": {"ext": "gif", "args": ["-an"], "range": True, "gif": True},
+    "gif": {"ext": "gif", "range": True, "gif": True},
     # Re-encodes. veryfast because this is somebody's own computer and the
     # alternative is a progress bar that never moves.
     "mp4": {"ext": "mp4", "range": True, "args": [
@@ -121,12 +129,24 @@ CODEC_FAMILIES = {"vp09": "vp9", "h264": "avc1", "avc3": "avc1"}
 child = None
 
 
+def read_exact(size):
+    # Unbuffered reads let the GIF cancellation listener wait for a message
+    # without holding Python's buffered-stdin lock during process shutdown.
+    data = bytearray()
+    while len(data) < size:
+        chunk = os.read(sys.stdin.fileno(), min(size - len(data), 65536))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data
+
+
 def read_message():
-    raw = sys.stdin.buffer.read(4)
+    raw = read_exact(4)
     if len(raw) < 4:
         return None
     (length,) = struct.unpack("@I", raw)
-    body = sys.stdin.buffer.read(length)
+    body = read_exact(length)
     if len(body) < length:
         return None
     return json.loads(body.decode("utf-8"))
@@ -441,7 +461,7 @@ def report(paths=None):
         # rather than comparing version numbers, so a helper from before a
         # feature shuts that feature alone instead of being called out of date
         # and taking video downloads with it.
-        "can": {"convert": True, "name": True},
+        "can": {"convert": True, "name": True, "videoTrim": True, "videoGif": True},
         "platform": sys.platform,
         "machine": platform.machine(),
         "python": platform.python_version(),
@@ -457,9 +477,22 @@ def report(paths=None):
 
 def stop_child(*_):
     """Firefox kills the helper when the add-on disconnects; take yt-dlp along."""
-    if child and child.poll() is None:
-        child.terminate()
+    stop_process(child)
     sys.exit(0)
+
+
+def stop_process(process):
+    if process is None:
+        return
+    try:
+        if getattr(process, "cta_windows_job", None):
+            process.cta_windows_job.stop()
+        elif getattr(process, "cta_process_group", False):
+            os.killpg(process.pid, signal.SIGKILL)
+        elif process.poll() is None:
+            process.terminate()
+    except ProcessLookupError:
+        pass
 
 
 def wanted_url(url):
@@ -596,8 +629,7 @@ def probe(message):
     }
 
 
-def download(message):
-    global child
+def download(message, job=None):
 
     url = wanted_url(message.get("url", ""))
     if not url:
@@ -614,12 +646,21 @@ def download(message):
         return {"type": "error", "reason": "no-ytdlp",
                 "detail": "yt-dlp is not installed, or not on the PATH."}
 
+    choice = message.get("format")
+    if isinstance(choice, dict) and choice.get("container") == "gif":
+        return download_gif(message, choice, url, folder, ytdlp, job)
+
     try:
-        chosen = format_args(message.get("format"))
-        container = one_of((message.get("format") or {}).get("container"),
+        chosen = format_args(choice)
+        container = one_of((choice if isinstance(choice, dict) else {}).get("container"),
                            CONTAINERS, "container") or "mp4"
+        cut = range_args(message.get("range"))
     except ValueError as error:
         return {"type": "error", "reason": "bad-format", "detail": str(error)}
+
+    if cut and "--sponsorblock-remove" in chosen:
+        return {"type": "error", "reason": "bad-format",
+                "detail": "SponsorBlock removal cannot be combined with a time range."}
 
     # A name the user typed, or yt-dlp's own template. The extension stays
     # yt-dlp's: it decides the real container, and a webm merge can land as
@@ -631,11 +672,43 @@ def download(message):
         # A per cent sign means a field to yt-dlp, so a name holding one would
         # be read as part of the template rather than as itself. It goes.
         wanted = str(message["name"]).replace("%", "")
-        stem = free_name(folder, safe_stem(wanted, "video"), container).stem
+        stem = safe_stem(wanted, "video")
+        if not cut:
+            stem = free_name(folder, stem, container).stem
         template = f"{stem}.%(ext)s"
 
-    # The address goes after --, so one that starts with a dash cannot be read
-    # as an option. No shell is involved at any point.
+    ffmpeg, _ = locate("ffmpeg", paths)
+    if cut and not ffmpeg:
+        return {"type": "error", "reason": "no-ffmpeg", "detail": "Trimming needs FFmpeg."}
+
+    if cut:
+        job = job if job is not None else DownloadJob()
+        with tempfile.TemporaryDirectory(prefix=".cta-trim-", dir=folder) as temporary:
+            stage = Path(temporary)
+            command = download_command(ytdlp, ffmpeg, stage, template)
+            code, file, detail = run_download(command + chosen + cut + ["--", url], job)
+            with job.lock:
+                if job.cancelled:
+                    return {"type": "error", "reason": "cancelled"}
+                if code == 0 and staged_file(file, stage):
+                    if "--keep-video" in chosen:
+                        for retained in sorted(stage.iterdir()):
+                            if (retained != file and retained.stem == file.stem
+                                    and staged_file(retained, stage)):
+                                publish_download(folder, retained.stem, retained)
+                    return publish_download(folder, file.stem, file)
+            return {"type": "error", "reason": "ytdlp-failed", "code": code,
+                    "detail": detail or "No trimmed file was downloaded."}
+
+    command = download_command(ytdlp, ffmpeg, folder, template)
+    code, file, detail = run_download(command + chosen + cut + ["--", url])
+    if code == 0 and file and file.is_file():
+        return download_result(file)
+    return {"type": "error", "reason": "ytdlp-failed", "code": code, "detail": detail}
+
+
+def download_command(ytdlp, ffmpeg, folder, template):
+    # The address is appended after --. No shell is involved.
     command = [
         ytdlp,
         "--no-config",
@@ -658,7 +731,6 @@ def download(message):
     # or found in Downloads is invisible to it unless it is told. Handing over
     # the one this helper resolved also removes any chance of the two of them
     # picking different copies.
-    ffmpeg, _ = locate("ffmpeg", paths)
     if ffmpeg:
         command += ["--ffmpeg-location", ffmpeg]
 
@@ -666,68 +738,395 @@ def download(message):
     if runtime["found"] and runtime["name"] != "deno":
         command += ["--js-runtimes", runtime["name"]]
 
-    command += chosen + ["--", url]
+    return command
 
-    try:
-        child = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, shell=False,
-        )
-    except OSError as error:
-        child = None
-        return {"type": "error", "reason": "ytdlp-failed", "detail": str(error)}
 
+def run_download(command, job=None, phase=None):
     tail = deque(maxlen=TAIL_LINES)
     produced = None
+
+    def line_read(line):
+        nonlocal produced
+        if line.startswith(PROGRESS_MARK):
+            parts = (line[len(PROGRESS_MARK):].split("|") + ["", "", ""])[:3]
+            progress = {"type": "progress", "percent": parts[0].strip(),
+                        "speed": parts[1].strip(), "eta": parts[2].strip()}
+            if phase is not None:
+                progress["phase"] = phase
+            write_message(progress)
+        elif line.startswith(FILE_MARK):
+            produced = Path(line[len(FILE_MARK):].strip())
+        elif line.strip():
+            tail.append(line)
+
     try:
-        for line in child.stdout:
-            line = line.rstrip("\n")
-            if line.startswith(PROGRESS_MARK):
-                parts = (line[len(PROGRESS_MARK):].split("|") + ["", "", ""])[:3]
-                write_message({
-                    "type": "progress",
-                    "percent": parts[0].strip(),
-                    "speed": parts[1].strip(),
-                    "eta": parts[2].strip(),
-                })
-            elif line.startswith(FILE_MARK):
-                produced = line[len(FILE_MARK):].strip()
-            elif line.strip():
-                tail.append(line)
-    except BrokenPipeError:
-        # The add-on went away mid-download.
-        stop_child()
+        code = capture_lines(command, line_read, job)
+    except OSError as error:
+        return None, None, str(error)
+    return code, produced, "\n".join(tail)
 
-    code = child.wait()
-    child = None
 
-    if code == 0 and produced:
-        file = Path(produced)
-        return {
-            "type": "done",
-            "file": str(file),
-            "name": file.name,
-            "bytes": file.stat().st_size if file.is_file() else 0,
-        }
+def download_result(file):
     return {
-        "type": "error",
-        "reason": "ytdlp-failed",
-        "code": code,
-        "detail": "\n".join(tail),
+        "type": "done", "file": str(file), "name": file.name,
+        "bytes": file.stat().st_size,
     }
+
+
+def staged_file(file, stage):
+    return file and file.resolve().parent == stage.resolve() and file.is_file() and file.stat().st_size
 
 
 def wanted_seconds(value, limit, name):
     """A number of seconds, or None. Nothing from outside becomes an option."""
     if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} cannot be {value!r}")
     try:
         seconds = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{name} cannot be {value!r}")
-    if seconds < 0 or seconds > limit:
+    if not math.isfinite(seconds) or seconds < 0 or seconds > limit:
         raise ValueError(f"{name} cannot be {value!r}")
     return round(seconds, 3)
+
+
+def range_args(cut):
+    if cut is None:
+        return []
+    if not isinstance(cut, dict):
+        raise ValueError("A video range must be an object.")
+    start = wanted_seconds(cut.get("start"), math.inf, "From") or 0
+    end = wanted_seconds(cut.get("end"), math.inf, "To")
+    if end is not None and end <= start:
+        raise ValueError("To must be after From.")
+    precise = cut.get("precise", False)
+    if not isinstance(precise, bool):
+        raise ValueError("Precise cut must be true or false.")
+    # Fixed decimal notation keeps very short values out of exponent notation.
+    end_time = f"{end:.3f}" if end is not None else "inf"
+    args = ["--download-sections", f"*{start:.3f}-{end_time}"]
+    if precise:
+        args.append("--force-keyframes-at-cuts")
+    return args
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class JobLimits(ctypes.Structure):
+        _fields_ = [
+            ("per_process_time", ctypes.c_int64), ("per_job_time", ctypes.c_int64),
+            ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+            ("max_working_set", ctypes.c_size_t), ("active_limit", wintypes.DWORD),
+            ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+            ("scheduling", wintypes.DWORD),
+        ]
+
+    class ExtendedJobLimits(ctypes.Structure):
+        _fields_ = [("basic", JobLimits), ("io_counters", ctypes.c_uint64 * 6),
+                    ("memory_limits", ctypes.c_size_t * 4)]
+
+    class JobAccounting(ctypes.Structure):
+        _fields_ = [("time_totals", ctypes.c_int64 * 4), ("page_faults", wintypes.DWORD),
+                    ("total_processes", wintypes.DWORD), ("active_processes", wintypes.DWORD),
+                    ("terminated_processes", wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    class WindowsJob:
+        BASIC_ACCOUNTING = 1
+        EXTENDED_LIMITS = 9
+        KILL_ON_CLOSE = 0x2000
+
+        def __init__(self):
+            self.handle = kernel32.CreateJobObjectW(None, None)
+            if not self.handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            limits = ExtendedJobLimits()
+            limits.basic.flags = self.KILL_ON_CLOSE
+            if not kernel32.SetInformationJobObject(
+                self.handle, self.EXTENDED_LIMITS, ctypes.byref(limits), ctypes.sizeof(limits),
+            ):
+                error = ctypes.WinError(ctypes.get_last_error())
+                self.close()
+                raise error
+
+        def start(self, command, options):
+            # The launcher waits on stdin until it is inside the Job Object.
+            # yt-dlp and FFmpeg automatically inherit membership from it.
+            launcher = [sys.executable]
+            if not getattr(sys, "frozen", False):
+                launcher = [getattr(sys, "_base_executable", sys.executable),
+                            str(Path(__file__).resolve())]
+            process = subprocess.Popen(
+                [*launcher, "--run-job-child", *command], stdin=subprocess.PIPE, **options)
+            assigned = False
+            try:
+                if not kernel32.AssignProcessToJobObject(self.handle, int(process._handle)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                assigned = True
+                process.stdin.write("1")
+                process.stdin.close()
+            except BaseException:
+                with process:
+                    if assigned:
+                        self.stop()
+                    else:
+                        process.kill()
+                raise
+            process.cta_windows_job = self
+            return process
+
+        def stop(self):
+            if not kernel32.TerminateJobObject(self.handle, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.wait()
+
+        def wait(self):
+            accounting = JobAccounting()
+            while True:
+                if not kernel32.QueryInformationJobObject(
+                    self.handle, self.BASIC_ACCOUNTING, ctypes.byref(accounting),
+                    ctypes.sizeof(accounting), None,
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if accounting.active_processes == 0:
+                    return
+                time.sleep(0.01)
+
+        def close(self):
+            kernel32.CloseHandle(self.handle)
+
+
+class DownloadJob:
+    """One cancellable clip download on a dedicated native port."""
+
+    def __init__(self):
+        self.cancelled = False
+        self.process = None
+        self.lock = threading.Lock()
+
+    def listen(self):
+        try:
+            message = read_message()
+        except (ValueError, OSError):
+            return
+        if message is None or (isinstance(message, dict) and message.get("type") == "cancel"):
+            with self.lock:
+                self.cancelled = True
+                stop_process(self.process)
+
+    def start(self, command, options):
+        with self.lock:
+            if self.cancelled:
+                return None
+            if os.name == "nt":
+                windows_job = WindowsJob()
+                try:
+                    self.process = windows_job.start(command, options)
+                except BaseException:
+                    windows_job.close()
+                    raise
+            else:
+                self.process = subprocess.Popen(command, start_new_session=True, **options)
+                self.process.cta_process_group = True
+            return self.process
+
+    def finish(self, process):
+        windows_job = getattr(process, "cta_windows_job", None)
+        try:
+            if windows_job:
+                windows_job.wait()
+        finally:
+            with self.lock:
+                self.process = None
+                if windows_job:
+                    windows_job.close()
+
+
+def capture_lines(command, on_line, job=None):
+    global child
+    options = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                   text=True, errors="replace", bufsize=1, shell=False)
+    process = job.start(command, options) if job is not None else subprocess.Popen(command, **options)
+    if process is None:
+        return None
+    child = process
+    try:
+        with process:
+            try:
+                for line in process.stdout:
+                    on_line(line.rstrip("\n"))
+            except BaseException:
+                stop_process(process)
+                raise
+        return process.returncode
+    except BrokenPipeError:
+        sys.exit(0)
+    finally:
+        try:
+            if job is not None:
+                job.finish(process)
+        finally:
+            child = None
+
+
+def gif_filter(rate, width, colors=256, dither="bayer"):
+    return (
+        f"[0:v:0]fps={rate},scale={width}:-2:flags=lanczos,split[a][b];"
+        f"[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
+        f"[b][p]paletteuse=dither={GIF_DITHER[dither]}:diff_mode=rectangle[gif]"
+    )
+
+
+def gif_arguments(rate, width, colors=256, dither="bayer", repeat="forever"):
+    return ["-an", "-filter_complex", gif_filter(rate, width, colors, dither),
+            "-map", "[gif]", "-loop", str(GIF_REPEAT[repeat])]
+
+
+def encode_downloaded_gif(ffmpeg, source, output, start, length, rate, width,
+                          colors, dither, repeat, job):
+    tail = deque(maxlen=TAIL_LINES)
+    clip = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+            "-progress", "pipe:1", "-ss", str(start), "-t", str(length), "-i", str(source)]
+    scale = f"fps={rate},scale={width}:-2:flags=lanczos"
+    palette = output.with_name("palette.png")
+    generate = [*clip, "-filter_threads", "1",
+                "-vf", f"{scale},palettegen=max_colors={colors}:stats_mode=diff",
+                "-frames:v", "1", "-update", "1", str(palette)]
+    encode = [*clip, "-i", str(palette), "-filter_complex_threads", "1", "-an",
+              "-filter_complex", f"[0:v:0]{scale}[scaled];"
+              f"[scaled][1:v:0]paletteuse=dither={GIF_DITHER[dither]}:diff_mode=rectangle[gif]",
+              "-map", "[gif]", "-loop", str(GIF_REPEAT[repeat]), str(output)]
+
+    def line_read(line):
+        key, separator, value = line.partition("=")
+        if key == "out_time_us" and value.isdigit():
+            write_message({"type": "progress", "phase": "encode",
+                           "seconds": round(int(value) / 1000000, 2)})
+        elif line and not separator:
+            tail.append(line)
+
+    for command, result in ((generate, palette), (encode, output)):
+        try:
+            code = capture_lines(command, line_read, job)
+        except OSError as error:
+            return {"type": "error", "reason": "ffmpeg-failed", "detail": str(error)}
+        if code != 0 or not result.is_file() or not result.stat().st_size:
+            return {"type": "error", "reason": "ffmpeg-failed", "code": code,
+                    "detail": "\n".join(tail) or "FFmpeg produced no GIF frames."}
+    return None
+
+
+def move_without_replacing(source, output):
+    """Use native no-replace rename on filesystems without hard links."""
+    if os.name == "nt":
+        source.rename(output)
+        return
+
+    try:
+        os.link(source, output)
+        return
+    except OSError as error:
+        if error.errno not in (
+            errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS,
+        ):
+            raise
+        link_error = error
+
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    old_path, new_path = os.fsencode(source), os.fsencode(output)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        at_fdcwd = -100
+        rename_noreplace = 1
+        libc.renameat2.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        status = libc.renameat2(at_fdcwd, old_path, at_fdcwd, new_path, rename_noreplace)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_excl = 0x00000004
+        libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        status = libc.renamex_np(old_path, new_path, rename_excl)
+    else:
+        raise link_error
+    if status != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(source), None, str(output))
+
+
+def publish_download(folder, name, source):
+    # The staging folder is on the destination filesystem. Publish the
+    # completed file atomically, without reserving an empty destination.
+    stem = safe_stem(name, "video")
+    for count in itertools.count():
+        suffix = f" ({count})" if count else ""
+        output = folder / f"{stem}{suffix}{source.suffix}"
+        try:
+            move_without_replacing(source, output)
+        except FileExistsError:
+            continue
+        return download_result(output)
+
+
+def download_gif(message, choice, url, folder, ytdlp, job):
+    ffmpeg, _ = locate("ffmpeg", message.get("tools"))
+    if not ffmpeg:
+        return {"type": "error", "reason": "no-ffmpeg", "detail": "GIF encoding needs FFmpeg."}
+    try:
+        start = wanted_seconds(choice.get("start"), MAX_START, "From") or 0
+        length = wanted_seconds(choice.get("length"), MAX_LENGTH, "Length")
+        if length is None:
+            length = 3
+        if length < 0.01:
+            raise ValueError("GIF length must be at least 0.01 seconds.")
+        rate = one_of(choice.get("fps"), GIF_FPS, "fps") or 12
+        width = one_of(choice.get("width"), GIF_WIDTHS, "width") or 320
+        colors = one_of(choice.get("colors"), GIF_COLORS, "colors") or 256
+        dither = one_of(choice.get("dither"), GIF_DITHER, "dithering") or "bayer"
+        repeat = one_of(choice.get("repeat"), GIF_REPEAT, "loop") or "forever"
+    except ValueError as error:
+        return {"type": "error", "reason": "bad-format", "detail": str(error)}
+
+    job = job if job is not None else DownloadJob()
+    cancelled = {"type": "error", "reason": "cancelled"}
+    with tempfile.TemporaryDirectory(prefix=".cta-gif-", dir=folder) as temporary:
+        stage = Path(temporary)
+        inputs = stage / "source"
+        inputs.mkdir()
+        template = "%(title).150B [%(id)s].%(ext)s"
+        command = download_command(ytdlp, ffmpeg, inputs, template)
+        write_message({"type": "progress", "phase": "download"})
+        code, source, detail = run_download(command + ["-f", "bv/b", "--", url], job,
+                                            phase="download")
+        if job.cancelled:
+            return cancelled
+        if code != 0 or not staged_file(source, inputs):
+            return {"type": "error", "reason": "ytdlp-failed", "code": code,
+                    "detail": detail or "No video source was downloaded for the GIF."}
+
+        encoded = stage / "encoded.gif"
+        write_message({"type": "progress", "phase": "encode", "seconds": 0})
+        problem = encode_downloaded_gif(ffmpeg, source, encoded, start, length,
+                                        rate, width, colors, dither, repeat, job)
+        with job.lock:
+            if job.cancelled:
+                return cancelled
+            if problem:
+                return problem
+            return publish_download(folder, message.get("name") or source.stem, encoded)
 
 
 def safe_stem(stem, fallback):
@@ -824,20 +1223,12 @@ def convert(message):
     command += ["-i", str(source)]
     if plan.get("range") and length:
         command += ["-t", str(length)]
-    command += list(plan["args"])
+    if plan.get("gif"):
+        command += gif_arguments(fps or 12, width or 320)
+    else:
+        command += list(plan["args"])
     if plan.get("bitrate") and bitrate:
         command += ["-b:a", f"{bitrate}k"]
-    if plan.get("gif"):
-        # One pass over the clip to collect a palette and another to use it.
-        # split and palettegen in one filter chain is how ffmpeg does it
-        # without writing a palette file in between.
-        rate = fps or 12
-        size = width or 320
-        command += ["-filter_complex",
-                    f"fps={rate},scale={size}:-2:flags=lanczos,split[a][b];"
-                    "[a]palettegen=stats_mode=diff[p];"
-                    "[b][p]paletteuse=dither=bayer:bayer_scale=5"
-                    ":diff_mode=rectangle"]
     command += [str(out)]
 
     try:
@@ -923,6 +1314,9 @@ def handle(message):
 
 
 def main():
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
     signal.signal(signal.SIGTERM, stop_child)
     while True:
         try:
@@ -932,6 +1326,20 @@ def main():
             return
         if message is None:
             return
+        choice = message.get("format") if isinstance(message, dict) else None
+        gif = isinstance(choice, dict) and choice.get("container") == "gif"
+        if isinstance(message, dict) and message.get("type") == "download" and (
+            gif or message.get("range") is not None
+        ):
+            job = DownloadJob()
+            threading.Thread(target=job.listen, daemon=True).start()
+            try:
+                write_message(download(message, job))
+            except BrokenPipeError:
+                return
+            except Exception as error:
+                write_message({"type": "error", "reason": "helper-failed", "detail": str(error)})
+            return
         try:
             write_message(handle(message))
         except Exception as error:  # noqa: BLE001 - the add-on must hear about it
@@ -939,4 +1347,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and sys.argv[1:2] == ["--run-job-child"]:
+        if sys.stdin.buffer.read(1) != b"1":
+            sys.exit(1)
+        sys.exit(subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL,
+                                 stdout=sys.stdout, stderr=sys.stderr, shell=False))
     main()
