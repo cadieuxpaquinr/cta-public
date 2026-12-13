@@ -19,6 +19,7 @@ it looked.
 """
 
 import json
+import math
 import os
 import time
 import urllib.request
@@ -28,6 +29,8 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.parse
 from collections import deque
 from pathlib import Path
@@ -36,7 +39,7 @@ from pathlib import Path
 # moves at its own pace, so it is not the add-on's number. Raise the middle
 # number when the add-on can ask for something new, and say so in "can" below
 # as well, because that is what the add-on actually reads.
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 # What this used to be, and what an add-on from before semantic versioning
 # still looks for: a bare number, refusing to answer anything to a report
@@ -76,6 +79,9 @@ METHODS = ("repackage", "compatible")
 AUDIO_BITRATES = (320, 256, 192, 160, 128, 96, 64)
 GIF_FPS = (5, 10, 12, 15, 20, 25)
 GIF_WIDTHS = (240, 320, 480, 640, 800)
+GIF_COLORS = (64, 128, 256)
+GIF_DITHER = {"bayer": "bayer:bayer_scale=5", "diffusion": "sierra2_4a", "none": "none"}
+GIF_REPEAT = {"forever": 0, "once": -1}
 # A cut can start anywhere in a long film, but asking for an hour of GIF is a
 # mistake rather than an intention.
 MAX_START = 24 * 60 * 60
@@ -87,7 +93,7 @@ CONVERSIONS = {
     # A GIF is pictures and no sound, cut to a range, scaled, and with a
     # palette worked out from the clip itself: the default palette is what
     # makes a bad GIF look like a broken one.
-    "gif": {"ext": "gif", "args": ["-an"], "range": True, "gif": True},
+    "gif": {"ext": "gif", "range": True, "gif": True},
     # Re-encodes. veryfast because this is somebody's own computer and the
     # alternative is a progress bar that never moves.
     "mp4": {"ext": "mp4", "range": True, "args": [
@@ -121,12 +127,24 @@ CODEC_FAMILIES = {"vp09": "vp9", "h264": "avc1", "avc3": "avc1"}
 child = None
 
 
+def read_exact(size):
+    # Unbuffered reads let the GIF cancellation listener wait for a message
+    # without holding Python's buffered-stdin lock during process shutdown.
+    data = bytearray()
+    while len(data) < size:
+        chunk = os.read(sys.stdin.fileno(), min(size - len(data), 65536))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data
+
+
 def read_message():
-    raw = sys.stdin.buffer.read(4)
+    raw = read_exact(4)
     if len(raw) < 4:
         return None
     (length,) = struct.unpack("@I", raw)
-    body = sys.stdin.buffer.read(length)
+    body = read_exact(length)
     if len(body) < length:
         return None
     return json.loads(body.decode("utf-8"))
@@ -441,7 +459,7 @@ def report(paths=None):
         # rather than comparing version numbers, so a helper from before a
         # feature shuts that feature alone instead of being called out of date
         # and taking video downloads with it.
-        "can": {"convert": True, "name": True},
+        "can": {"convert": True, "name": True, "videoTrim": True, "videoGif": True},
         "platform": sys.platform,
         "machine": platform.machine(),
         "python": platform.python_version(),
@@ -457,9 +475,20 @@ def report(paths=None):
 
 def stop_child(*_):
     """Firefox kills the helper when the add-on disconnects; take yt-dlp along."""
-    if child and child.poll() is None:
-        child.terminate()
+    stop_process(child)
     sys.exit(0)
+
+
+def stop_process(process):
+    if process is None or process.poll() is not None:
+        return
+    try:
+        if getattr(process, "cta_process_group", False):
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        pass
 
 
 def wanted_url(url):
@@ -596,8 +625,7 @@ def probe(message):
     }
 
 
-def download(message):
-    global child
+def download(message, job=None):
 
     url = wanted_url(message.get("url", ""))
     if not url:
@@ -614,10 +642,15 @@ def download(message):
         return {"type": "error", "reason": "no-ytdlp",
                 "detail": "yt-dlp is not installed, or not on the PATH."}
 
+    choice = message.get("format")
+    if isinstance(choice, dict) and choice.get("container") == "gif":
+        return download_gif(message, choice, url, folder, ytdlp, job)
+
     try:
-        chosen = format_args(message.get("format"))
-        container = one_of((message.get("format") or {}).get("container"),
+        chosen = format_args(choice)
+        container = one_of((choice if isinstance(choice, dict) else {}).get("container"),
                            CONTAINERS, "container") or "mp4"
+        cut = range_args(message.get("range"))
     except ValueError as error:
         return {"type": "error", "reason": "bad-format", "detail": str(error)}
 
@@ -634,8 +667,18 @@ def download(message):
         stem = free_name(folder, safe_stem(wanted, "video"), container).stem
         template = f"{stem}.%(ext)s"
 
-    # The address goes after --, so one that starts with a dash cannot be read
-    # as an option. No shell is involved at any point.
+    ffmpeg, _ = locate("ffmpeg", paths)
+    if cut and not ffmpeg:
+        return {"type": "error", "reason": "no-ffmpeg", "detail": "Trimming needs FFmpeg."}
+    command = download_command(ytdlp, ffmpeg, folder, template)
+    code, file, detail = run_download(command + chosen + cut + ["--", url])
+    if code == 0 and file and file.is_file():
+        return download_result(file)
+    return {"type": "error", "reason": "ytdlp-failed", "code": code, "detail": detail}
+
+
+def download_command(ytdlp, ffmpeg, folder, template):
+    # The address is appended after --. No shell is involved.
     command = [
         ytdlp,
         "--no-config",
@@ -658,7 +701,6 @@ def download(message):
     # or found in Downloads is invisible to it unless it is told. Handing over
     # the one this helper resolved also removes any chance of the two of them
     # picking different copies.
-    ffmpeg, _ = locate("ffmpeg", paths)
     if ffmpeg:
         command += ["--ffmpeg-location", ffmpeg]
 
@@ -666,54 +708,38 @@ def download(message):
     if runtime["found"] and runtime["name"] != "deno":
         command += ["--js-runtimes", runtime["name"]]
 
-    command += chosen + ["--", url]
+    return command
 
-    try:
-        child = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, shell=False,
-        )
-    except OSError as error:
-        child = None
-        return {"type": "error", "reason": "ytdlp-failed", "detail": str(error)}
 
+def run_download(command, job=None):
     tail = deque(maxlen=TAIL_LINES)
     produced = None
+
+    def line_read(line):
+        nonlocal produced
+        if line.startswith(PROGRESS_MARK):
+            parts = (line[len(PROGRESS_MARK):].split("|") + ["", "", ""])[:3]
+            progress = {"type": "progress", "percent": parts[0].strip(),
+                        "speed": parts[1].strip(), "eta": parts[2].strip()}
+            if job is not None:
+                progress["phase"] = "download"
+            write_message(progress)
+        elif line.startswith(FILE_MARK):
+            produced = Path(line[len(FILE_MARK):].strip())
+        elif line.strip():
+            tail.append(line)
+
     try:
-        for line in child.stdout:
-            line = line.rstrip("\n")
-            if line.startswith(PROGRESS_MARK):
-                parts = (line[len(PROGRESS_MARK):].split("|") + ["", "", ""])[:3]
-                write_message({
-                    "type": "progress",
-                    "percent": parts[0].strip(),
-                    "speed": parts[1].strip(),
-                    "eta": parts[2].strip(),
-                })
-            elif line.startswith(FILE_MARK):
-                produced = line[len(FILE_MARK):].strip()
-            elif line.strip():
-                tail.append(line)
-    except BrokenPipeError:
-        # The add-on went away mid-download.
-        stop_child()
+        code = capture_lines(command, line_read, job)
+    except OSError as error:
+        return None, None, str(error)
+    return code, produced, "\n".join(tail)
 
-    code = child.wait()
-    child = None
 
-    if code == 0 and produced:
-        file = Path(produced)
-        return {
-            "type": "done",
-            "file": str(file),
-            "name": file.name,
-            "bytes": file.stat().st_size if file.is_file() else 0,
-        }
+def download_result(file):
     return {
-        "type": "error",
-        "reason": "ytdlp-failed",
-        "code": code,
-        "detail": "\n".join(tail),
+        "type": "done", "file": str(file), "name": file.name,
+        "bytes": file.stat().st_size,
     }
 
 
@@ -721,13 +747,185 @@ def wanted_seconds(value, limit, name):
     """A number of seconds, or None. Nothing from outside becomes an option."""
     if value is None or value == "":
         return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} cannot be {value!r}")
     try:
         seconds = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{name} cannot be {value!r}")
-    if seconds < 0 or seconds > limit:
+    if not math.isfinite(seconds) or seconds < 0 or seconds > limit:
         raise ValueError(f"{name} cannot be {value!r}")
     return round(seconds, 3)
+
+
+def range_args(cut):
+    if cut is None:
+        return []
+    if not isinstance(cut, dict):
+        raise ValueError("A video range must be an object.")
+    start = wanted_seconds(cut.get("start"), math.inf, "From") or 0
+    end = wanted_seconds(cut.get("end"), math.inf, "To")
+    if end is not None and end <= start:
+        raise ValueError("To must be after From.")
+    precise = cut.get("precise", False)
+    if not isinstance(precise, bool):
+        raise ValueError("Precise cut must be true or false.")
+    # Fixed decimal notation keeps very short values out of exponent notation.
+    end_time = f"{end:.3f}" if end is not None else "inf"
+    args = ["--download-sections", f"*{start:.3f}-{end_time}"]
+    if precise:
+        args.append("--force-keyframes-at-cuts")
+    return args
+
+
+class GifJob:
+    """One cancellable download and encode on a dedicated native port."""
+
+    def __init__(self):
+        self.cancelled = False
+        self.process = None
+        self.lock = threading.Lock()
+
+    def listen(self):
+        try:
+            message = read_message()
+        except (ValueError, OSError):
+            return
+        if message is None or (isinstance(message, dict) and message.get("type") == "cancel"):
+            with self.lock:
+                self.cancelled = True
+                stop_process(self.process)
+
+    def start(self, command, options):
+        with self.lock:
+            if self.cancelled:
+                return None
+            group = os.name != "nt"
+            self.process = subprocess.Popen(command, start_new_session=group, **options)
+            self.process.cta_process_group = group
+            return self.process
+
+
+def capture_lines(command, on_line, job=None):
+    global child
+    options = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                   text=True, errors="replace", bufsize=1, shell=False)
+    process = job.start(command, options) if job is not None else subprocess.Popen(command, **options)
+    if process is None:
+        return None
+    child = process
+    try:
+        with process:
+            try:
+                for line in process.stdout:
+                    on_line(line.rstrip("\n"))
+            except BrokenPipeError:
+                stop_child()
+        return process.returncode
+    finally:
+        child = None
+
+
+def gif_filter(rate, width, colors=256, dither="bayer"):
+    return (
+        f"[0:v:0]fps={rate},scale={width}:-2:flags=lanczos,split[a][b];"
+        f"[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
+        f"[b][p]paletteuse=dither={GIF_DITHER[dither]}:diff_mode=rectangle[gif]"
+    )
+
+
+def gif_arguments(rate, width, colors=256, dither="bayer", repeat="forever"):
+    return ["-an", "-filter_complex", gif_filter(rate, width, colors, dither),
+            "-map", "[gif]", "-loop", str(GIF_REPEAT[repeat])]
+
+
+def encode_downloaded_gif(ffmpeg, source, output, start, length, arguments, job):
+    tail = deque(maxlen=TAIL_LINES)
+    command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+               "-progress", "pipe:1", "-ss", str(start), "-t", str(length),
+               "-i", str(source), *arguments, str(output)]
+
+    def line_read(line):
+        key, separator, value = line.partition("=")
+        if key == "out_time_us" and value.isdigit():
+            write_message({"type": "progress", "phase": "encode",
+                           "seconds": round(int(value) / 1000000, 2)})
+        elif line and not separator:
+            tail.append(line)
+
+    try:
+        code = capture_lines(command, line_read, job)
+    except OSError as error:
+        return {"type": "error", "reason": "ffmpeg-failed", "detail": str(error)}
+    if code != 0 or not output.is_file() or not output.stat().st_size:
+        return {"type": "error", "reason": "ffmpeg-failed", "code": code,
+                "detail": "\n".join(tail) or "FFmpeg produced no GIF frames."}
+    return None
+
+
+def save_downloaded_gif(folder, name, source):
+    # Reserve the path exclusively. Concurrent jobs must never replace
+    # something that was saved between checking a name and publishing it.
+    while True:
+        output = free_name(folder, name, "gif")
+        try:
+            with output.open("xb"):
+                pass
+        except FileExistsError:
+            continue
+        try:
+            source.replace(output)
+        except OSError:
+            output.unlink(missing_ok=True)
+            raise
+        return download_result(output)
+
+
+def download_gif(message, choice, url, folder, ytdlp, job):
+    ffmpeg, _ = locate("ffmpeg", message.get("tools"))
+    if not ffmpeg:
+        return {"type": "error", "reason": "no-ffmpeg", "detail": "GIF encoding needs FFmpeg."}
+    try:
+        start = wanted_seconds(choice.get("start"), MAX_START, "From") or 0
+        length = wanted_seconds(choice.get("length"), MAX_LENGTH, "Length")
+        if length is None:
+            length = 3
+        if length < 0.01:
+            raise ValueError("GIF length must be at least 0.01 seconds.")
+        rate = one_of(choice.get("fps"), GIF_FPS, "fps") or 12
+        width = one_of(choice.get("width"), GIF_WIDTHS, "width") or 320
+        colors = one_of(choice.get("colors"), GIF_COLORS, "colors") or 256
+        dither = one_of(choice.get("dither"), GIF_DITHER, "dithering") or "bayer"
+        repeat = one_of(choice.get("repeat"), GIF_REPEAT, "loop") or "forever"
+    except ValueError as error:
+        return {"type": "error", "reason": "bad-format", "detail": str(error)}
+
+    job = job if job is not None else GifJob()
+    cancelled = {"type": "error", "reason": "cancelled"}
+    with tempfile.TemporaryDirectory(prefix=".cta-gif-", dir=folder) as temporary:
+        stage = Path(temporary)
+        inputs = stage / "source"
+        inputs.mkdir()
+        template = "%(title).150B [%(id)s].%(ext)s"
+        command = download_command(ytdlp, ffmpeg, inputs, template)
+        write_message({"type": "progress", "phase": "download"})
+        code, source, detail = run_download(command + ["-f", "bv/b", "--", url], job)
+        if job.cancelled:
+            return cancelled
+        if code != 0 or not source or source.resolve().parent != inputs.resolve() or not source.is_file():
+            return {"type": "error", "reason": "ytdlp-failed", "code": code,
+                    "detail": detail or "No video source was downloaded for the GIF."}
+
+        encoded = stage / "encoded.gif"
+        write_message({"type": "progress", "phase": "encode", "seconds": 0})
+        problem = encode_downloaded_gif(ffmpeg, source, encoded, start, length,
+                                        gif_arguments(rate, width, colors, dither, repeat), job)
+        with job.lock:
+            if job.cancelled:
+                return cancelled
+            if problem:
+                return problem
+            return save_downloaded_gif(folder, message.get("name") or source.stem, encoded)
 
 
 def safe_stem(stem, fallback):
@@ -824,20 +1022,12 @@ def convert(message):
     command += ["-i", str(source)]
     if plan.get("range") and length:
         command += ["-t", str(length)]
-    command += list(plan["args"])
+    if plan.get("gif"):
+        command += gif_arguments(fps or 12, width or 320)
+    else:
+        command += list(plan["args"])
     if plan.get("bitrate") and bitrate:
         command += ["-b:a", f"{bitrate}k"]
-    if plan.get("gif"):
-        # One pass over the clip to collect a palette and another to use it.
-        # split and palettegen in one filter chain is how ffmpeg does it
-        # without writing a palette file in between.
-        rate = fps or 12
-        size = width or 320
-        command += ["-filter_complex",
-                    f"fps={rate},scale={size}:-2:flags=lanczos,split[a][b];"
-                    "[a]palettegen=stats_mode=diff[p];"
-                    "[b][p]paletteuse=dither=bayer:bayer_scale=5"
-                    ":diff_mode=rectangle"]
     command += [str(out)]
 
     try:
@@ -923,6 +1113,9 @@ def handle(message):
 
 
 def main():
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
     signal.signal(signal.SIGTERM, stop_child)
     while True:
         try:
@@ -931,6 +1124,18 @@ def main():
             write_message({"type": "error", "reason": "bad-message", "detail": str(error)})
             return
         if message is None:
+            return
+        choice = message.get("format") if isinstance(message, dict) else None
+        gif = isinstance(choice, dict) and choice.get("container") == "gif"
+        if gif and message.get("type") == "download":
+            job = GifJob()
+            threading.Thread(target=job.listen, daemon=True).start()
+            try:
+                write_message(download(message, job))
+            except BrokenPipeError:
+                return
+            except Exception as error:
+                write_message({"type": "error", "reason": "helper-failed", "detail": str(error)})
             return
         try:
             write_message(handle(message))
