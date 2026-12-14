@@ -237,12 +237,22 @@ Remove-Item 'HKCU:\Software\Mozilla\NativeMessagingHosts\cta_plugin'
 
 ## After it is installed
 
-The add-on's home page will tell you what is still missing. Video downloads
-also need **yt-dlp**, and **ffmpeg** for sites that send the picture and the
-sound separately, which above 360p includes YouTube. The home page links to
-both.
+| External dependency | Features that use it |
+| --- | --- |
+| CTA companion | Video downloads, MP3/M4A conversion, and the Media editor |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) | Video downloads |
+| [FFmpeg](https://ffmpeg.org/download.html) | Merging separate video and audio tracks, video trims and GIFs, MP3/M4A conversion, and the Media editor |
+| [Node.js](https://nodejs.org/en/download) | YouTube downloads |
+| Python 3 | The companion’s Python installer and source version |
 
-**You can leave them in Downloads.** Both are looked for there, including
+For YouTube downloads, install Node.js on your PATH. On Windows, use
+companion 1.1.1 or later to detect Node.js from the saved Windows PATH. Some yt-dlp packages require a separate installation of the
+YouTube components. [yt-dlp’s package instructions](https://github.com/yt-dlp/yt-dlp/wiki/EJS#step-2-install-ejs-challenge-solver-scripts-yt-dlp-ejs)
+
+Open **Video downloads** on the add-on’s home page and choose **Check again**
+to see which tools the companion finds.
+
+**You can leave yt-dlp and FFmpeg in Downloads.** Both are looked for there, including
 inside the folder an unzipped ffmpeg build makes, and inside the second folder
 of the same name that Windows adds when you use "Extract All". There is
 nothing to move and no PATH to edit. If you keep them somewhere else, say
